@@ -7,6 +7,7 @@ import queue
 import logging
 import os
 import hashlib
+import json
 from collections import deque
 from pathlib import Path
 
@@ -42,14 +43,17 @@ exported_anomalies = []
 
 SHAP_MAX_SEQ_LEN = int(os.getenv('SHAP_MAX_SEQ_LEN', '12'))
 
-DEFAULT_ANON_EPSILON = float(os.getenv('ANONYMIZER_EPSILON', '0.0'))
-ANONYMIZER_SENSITIVITY = float(os.getenv('ANONYMIZER_SENSITIVITY', '0.0'))
+DEFAULT_ANON_EPSILON = float(os.getenv('ANONYMIZER_EPSILON', '0.5'))
+ANONYMIZER_SENSITIVITY = float(os.getenv('ANONYMIZER_SENSITIVITY', '0.02'))
 EPSILON_MIN = float(os.getenv('ANONYMIZER_EPSILON_MIN', '0.01'))
 EPSILON_MAX = float(os.getenv('ANONYMIZER_EPSILON_MAX', '1.0'))
 EPSILON_STEP = float(os.getenv('ANONYMIZER_EPSILON_STEP', '0.01'))
 SENSITIVE_FEATURES = tuple(os.getenv('ANONYMIZER_SENSITIVE_FEATURES', 'dl_bitrate,ul_bitrate').split(','))
 EXPERIMENT_MODEL_ID = os.getenv('PRIVATEER_EXPERIMENT_ID', 'experiments/20250313-181907')
-DEFAULT_THRESHOLD = float(os.getenv('PRIVATEER_DEFAULT_THRESHOLD', '0.1216268390417099'))
+DEFAULT_THRESHOLD = float(os.getenv('PRIVATEER_DEFAULT_THRESHOLD', '0.487431436777115'))
+DEFAULT_THRESHOLD_FPGA = float(os.getenv('PRIVATEER_DEFAULT_THRESHOLD_FPGA', '0.4874314069747925'))
+DEFAULT_THRESHOLD_CPU = float(os.getenv('PRIVATEER_DEFAULT_THRESHOLD_CPU', '0.48743143677711487'))
+THRESHOLD_CACHE_FILENAME = os.getenv('PRIVATEER_THRESHOLD_CACHE_FILE', 'demo_thresholds.json')
 
 def _env_as_bool(value: str | None, default: bool = False) -> bool:
     if value is None:
@@ -73,11 +77,11 @@ MISP_USERNAME = os.getenv('MISP_USERNAME') or "infili@misp.testing"
 MISP_PASSWORD = os.getenv('MISP_PASSWORD') or "]3L2>9bzS'RFM*Z"
 
 MLFLOW_RUN_ID = _env_as_str('PRIVATEER_MLFLOW_RUN_ID')
-MLFLOW_RUN_NAME = _env_as_str('PRIVATEER_MLFLOW_RUN_NAME', 'bright-chimp-326')
+MLFLOW_RUN_NAME = _env_as_str('PRIVATEER_MLFLOW_RUN_NAME')
 MLFLOW_ARTIFACT_PATH = _env_as_str('PRIVATEER_MLFLOW_ARTIFACT_PATH', 'TransformerAD')
 INFERENCE_DATASET_FILENAME = os.getenv('PRIVATEER_INFERENCE_DATASET', 'val_inference.csv')
 TUNING_DATASET_FILENAME = os.getenv('PRIVATEER_TUNING_DATASET', 'val_inference.csv')
-RECOMPUTE_THRESHOLD = _env_as_bool(os.getenv('PRIVATEER_RECOMPUTE_THRESHOLD'), default=True)
+RECOMPUTE_THRESHOLD = _env_as_bool(os.getenv('PRIVATEER_RECOMPUTE_THRESHOLD'), default=False)
 TARGET_FPR = float(os.getenv('PRIVATEER_TARGET_FPR', '0.01'))
 THRESHOLD_STRATEGY = os.getenv('PRIVATEER_THRESHOLD_STRATEGY', 'f1').strip().lower()
 TARGET_PRECISION = float(os.getenv('PRIVATEER_TARGET_PRECISION', '0.90'))
@@ -85,7 +89,8 @@ TARGET_PRECISION = float(os.getenv('PRIVATEER_TARGET_PRECISION', '0.90'))
 urllib3.disable_warnings(InsecureRequestWarning)
 
 
-XAI_SHAP_BASE_URL = "http://localhost:5000/xai/shap"
+XAI_BASE_URL = os.getenv('PRIVATEER_XAI_BASE_URL', 'http://127.0.0.1:5001').rstrip('/')
+XAI_SHAP_BASE_URL = f"{XAI_BASE_URL}/xai/shap"
 
 # Simulation pacing: default to 0s (no artificial delay) so throughput reflects raw model speed.
 SIMULATION_INTERVAL_SECONDS = float(os.getenv('PRIVATEER_SIM_INTERVAL', '0.0'))
@@ -319,6 +324,7 @@ class PrivateerAnomalyDetector:
         self.metadata = MetadataConfig()
         self.input_features = self.metadata.get_input_features()
         self.mlflow_config = MLFlowConfig()
+        self.mlflow_config.enabled = _env_as_bool(os.getenv('PRIVATEER_MLFLOW_ENABLED'), default=False)
         self.paths_config = PathConfig()
         self.inference_dataset_path = (self.paths_config.processed_dir / INFERENCE_DATASET_FILENAME).as_posix()
         self.tuning_dataset_path = (self.paths_config.processed_dir / TUNING_DATASET_FILENAME).as_posix()
@@ -333,7 +339,10 @@ class PrivateerAnomalyDetector:
         self.test_ds = self.data_processor.get_dataset(self.inference_dataset_path, only_benign=False)
         # Shuffle for demo to surface attacks quickly
         self.test_dl = self.data_processor.get_dataloader(self.inference_dataset_path, only_benign=False, train=True)
-        self.threshold = DEFAULT_THRESHOLD  # Default threshold (overridden if recomputed)
+        if self.device.type == 'cpu':
+            self.threshold = DEFAULT_THRESHOLD_CPU
+        else:
+            self.threshold = DEFAULT_THRESHOLD_FPGA
         self.loss_fn = None
         self.model = None
         self.hitl_enabled = False
@@ -351,16 +360,18 @@ class PrivateerAnomalyDetector:
 
     def _load_model_from_mlflow(self) -> bool:
         """Attempt to pull the model + metadata from MLflow."""
+        if not self.mlflow_config.enabled:
+            return False
+
         if not (self.mlflow_run_id or self.mlflow_run_name):
             return False
 
         tracking_candidates: list[str] = []
-        if self.mlflow_config.tracking_uri:
-            tracking_candidates.append(self.mlflow_config.tracking_uri)
-
         local_tracking = f"file://{PathConfig().root_dir / 'mlruns'}"
-        if local_tracking not in tracking_candidates:
-            tracking_candidates.append(local_tracking)
+        tracking_candidates.append(local_tracking)
+
+        if self.mlflow_config.tracking_uri and self.mlflow_config.tracking_uri not in tracking_candidates:
+            tracking_candidates.append(self.mlflow_config.tracking_uri)
 
         for tracking_uri in tracking_candidates:
             try:
@@ -398,30 +409,77 @@ class PrivateerAnomalyDetector:
     def _load_local_model(self) -> None:
         """Fallback to loading weights from the local experiments directory."""
         logging.info(f"Falling back to experiment artifacts at {self.experiment_id}...")
-        model_config = ModelConfig(
-            model_name=self.model_name,
-            input_size=len(self.input_features),
-            seq_len=SHAP_MAX_SEQ_LEN
-        )
         paths_config = PathConfig()
         state_dict = load_model_weights(self.experiment_id, paths_config)
+        model_config = self._infer_model_config_from_state_dict(state_dict)
         self.model = TransformerAD(model_config=model_config)
-        load_result = self.model.load_state_dict(state_dict, strict=False)
-        if isinstance(load_result, tuple):
-            missing_keys, unexpected_keys = load_result
-        else:
-            missing_keys = getattr(load_result, 'missing_keys', [])
-            unexpected_keys = getattr(load_result, 'unexpected_keys', [])
-        if missing_keys or unexpected_keys:
-            logging.warning(
-                "Model state dict mismatch; missing keys: %s, unexpected keys: %s",
-                missing_keys,
-                unexpected_keys
-            )
+        try:
+            self.model.load_state_dict(state_dict, strict=True)
+        except Exception as exc:
+            raise RuntimeError(
+                "Model checkpoint is incompatible with the current TransformerAD architecture. "
+                "Please use a checkpoint produced by this code version."
+            ) from exc
         self.model.to(self.device)
         self.model.eval()
         loss_fn_name = TrainingConfig().loss_fn_name
         self.loss_fn = getattr(torch.nn, loss_fn_name)(reduction='none')
+
+    def _infer_model_config_from_state_dict(self, state_dict: dict) -> ModelConfig:
+        """Infer transformer dimensions from checkpoint weights to prevent mismatch loads."""
+        default_cfg = ModelConfig(
+            model_name=self.model_name,
+            input_size=len(self.input_features),
+            seq_len=SHAP_MAX_SEQ_LEN
+        )
+
+        embed_weight = state_dict.get('embed.weight')
+        compress_weight = state_dict.get('compress.0.weight')
+
+        input_size = int(embed_weight.shape[1]) if embed_weight is not None else default_cfg.input_size
+        embed_dim = int(embed_weight.shape[0]) if embed_weight is not None else default_cfg.embed_dim
+        latent_dim = int(compress_weight.shape[0]) if compress_weight is not None else default_cfg.latent_dim
+
+        layer_ids = [
+            int(parts[2])
+            for key in state_dict.keys()
+            if key.startswith('transformer_encoder.layers.')
+            for parts in [key.split('.')]
+            if len(parts) > 2 and parts[2].isdigit()
+        ]
+        num_layers = max(layer_ids) + 1 if layer_ids else default_cfg.num_layers
+
+        num_heads = default_cfg.num_heads
+        if embed_dim % num_heads != 0:
+            compatible_heads = [h for h in (8, 4, 2, 1) if embed_dim % h == 0]
+            num_heads = compatible_heads[0] if compatible_heads else 1
+            logging.warning(
+                "Adjusted num_heads from %d to %d to match embed_dim=%d.",
+                default_cfg.num_heads,
+                num_heads,
+                embed_dim
+            )
+
+        inferred_cfg = ModelConfig(
+            model_name=self.model_name,
+            input_size=input_size,
+            num_layers=num_layers,
+            embed_dim=embed_dim,
+            latent_dim=latent_dim,
+            num_heads=num_heads,
+            seq_len=SHAP_MAX_SEQ_LEN,
+            dropout=default_cfg.dropout
+        )
+
+        logging.info(
+            "Inferred local model config from checkpoint: input_size=%d, embed_dim=%d, latent_dim=%d, num_layers=%d, num_heads=%d",
+            inferred_cfg.input_size,
+            inferred_cfg.embed_dim,
+            inferred_cfg.latent_dim,
+            inferred_cfg.num_layers,
+            inferred_cfg.num_heads
+        )
+        return inferred_cfg
 
     def detect_anomaly(self, input_batch):
         """
@@ -771,7 +829,7 @@ class NetworkTrafficSimulator:
                 'dtype': str(tensor_cpu.dtype)
             }
             response = requests.post(
-                'http://localhost:5000/api/shap/calculate/string_json',
+                f'{XAI_BASE_URL}/api/shap/calculate/string_json',
                 json=payload,
                 timeout=10
             )
@@ -817,6 +875,85 @@ if torch.cuda.is_available() and detector.device.type != 'cpu':
 else:
     logging.info("Running single-device simulation on %s", detector.device.type)
 
+
+def _threshold_cache_path() -> Path:
+    """Return the on-disk cache path for per-device demo thresholds."""
+    paths = PathConfig()
+    return paths.root_dir / EXPERIMENT_MODEL_ID / THRESHOLD_CACHE_FILENAME
+
+
+def _load_threshold_cache() -> dict[str, float]:
+    path = _threshold_cache_path()
+    if not path.exists():
+        return {}
+    try:
+        with path.open('r', encoding='utf-8') as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): float(v) for k, v in raw.items()}
+    except Exception as exc:
+        logging.warning("Unable to read threshold cache at %s: %s", path, exc)
+        return {}
+
+
+def _save_threshold_cache(thresholds: dict[str, float]) -> None:
+    path = _threshold_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('w', encoding='utf-8') as f:
+            json.dump({k: float(v) for k, v in thresholds.items()}, f, indent=2, sort_keys=True)
+    except Exception as exc:
+        logging.warning("Unable to persist threshold cache at %s: %s", path, exc)
+
+
+def _initialize_device_thresholds() -> None:
+    """
+    Initialize per-device thresholds with this priority:
+    1) explicit env vars
+    2) cached per-device values
+    3) one-time recompute + cache
+    """
+    cache = _load_threshold_cache()
+    updated = False
+
+    for sim in simulators:
+        label = sim.device_label.lower()
+        explicit_env = (
+            os.getenv('PRIVATEER_DEFAULT_THRESHOLD_CPU')
+            if label == 'cpu'
+            else os.getenv('PRIVATEER_DEFAULT_THRESHOLD_FPGA')
+        )
+
+        if explicit_env is not None:
+            try:
+                sim.detector.threshold = float(explicit_env)
+                logging.info("Using explicit %s threshold from env: %.6f", label, sim.detector.threshold)
+                continue
+            except Exception as exc:
+                logging.warning("Invalid explicit %s threshold '%s': %s", label, explicit_env, exc)
+
+        if label in cache:
+            sim.detector.threshold = float(cache[label])
+            logging.info("Using cached %s threshold: %.6f", label, sim.detector.threshold)
+            continue
+
+        try:
+            computed = sim.detector.recompute_threshold(target_fpr=TARGET_FPR)
+            sim.detector.threshold = float(computed)
+            cache[label] = sim.detector.threshold
+            updated = True
+            logging.info("Computed %s threshold: %.6f", label, sim.detector.threshold)
+        except Exception as exc:
+            logging.warning("Unable to compute %s threshold; keeping %.6f (%s)",
+                            label, sim.detector.threshold, exc)
+
+    if updated:
+        _save_threshold_cache(cache)
+
+
+_initialize_device_thresholds()
+
 # Storage for real-time data
 realtime_data = {
     'timestamp': [],
@@ -839,9 +976,33 @@ for feature in detector.input_features:
     realtime_data['raw_feature_values'][feature] = [] 
 
 max_points = 200  # Keep last 200 points for display
-min_threshold = float(np.floor(detector.threshold * .1))
-max_threshold = float(np.ceil(detector.threshold * 10.))
 step_threshold = 0.0001
+
+
+def _threshold_bounds(value: float) -> tuple[float, float]:
+    """Compute slider bounds for a given threshold."""
+    min_threshold = float(np.floor(value * 0.1))
+    max_threshold = float(np.ceil(value * 10.0))
+    if max_threshold <= min_threshold:
+        max_threshold = min_threshold + step_threshold
+    return min_threshold, max_threshold
+
+
+def _get_simulator_by_label(label: str) -> NetworkTrafficSimulator | None:
+    for sim in simulators:
+        if sim.device_label == label:
+            return sim
+    return None
+
+
+fpga_sim = _get_simulator_by_label('fpga')
+cpu_sim = _get_simulator_by_label('cpu')
+fpga_threshold = fpga_sim.detector.threshold if fpga_sim else detector.threshold
+cpu_threshold = cpu_sim.detector.threshold if cpu_sim else detector.threshold
+fpga_min_threshold, fpga_max_threshold = _threshold_bounds(fpga_threshold)
+cpu_min_threshold, cpu_max_threshold = _threshold_bounds(cpu_threshold)
+has_fpga = fpga_sim is not None
+has_cpu = cpu_sim is not None
 
 
 def _empty_hitl_store():
@@ -1033,17 +1194,35 @@ app.layout = dbc.Container([
                     ]),
                     html.Hr(),
                     html.Div([
-                        html.Label("🎯 Anomaly Threshold:", className="form-label"),
+                        html.Label("🎯 Anomaly Threshold (FPGA):", className="form-label"),
                         dcc.Slider(
-                            id='threshold-slider',
-                            min=min_threshold,
-                            max=max_threshold,
+                            id='threshold-slider-fpga',
+                            min=fpga_min_threshold,
+                            max=fpga_max_threshold,
                             step=step_threshold,
-                            value=detector.threshold,
+                            value=fpga_threshold,
                             marks={
                                 value: f"{value:.3f}"
-                                for value in np.linspace(min_threshold, max_threshold, 10)
-                            },                            tooltip={"placement": "bottom", "always_visible": True}
+                                for value in np.linspace(fpga_min_threshold, fpga_max_threshold, 10)
+                            },
+                            tooltip={"placement": "bottom", "always_visible": True},
+                            disabled=not has_fpga
+                        )
+                    ], className="mb-3"),
+                    html.Div([
+                        html.Label("🎯 Anomaly Threshold (CPU):", className="form-label"),
+                        dcc.Slider(
+                            id='threshold-slider-cpu',
+                            min=cpu_min_threshold,
+                            max=cpu_max_threshold,
+                            step=step_threshold,
+                            value=cpu_threshold,
+                            marks={
+                                value: f"{value:.3f}"
+                                for value in np.linspace(cpu_min_threshold, cpu_max_threshold, 10)
+                            },
+                            tooltip={"placement": "bottom", "always_visible": True},
+                            disabled=not has_cpu
                         )
                     ], className="mb-3"),
                     html.Div([
@@ -1239,13 +1418,25 @@ app.layout = dbc.Container([
 # Callbacks
 @app.callback(
     Output('simulation-state', 'data', allow_duplicate=True),
-    Input('threshold-slider', 'value'),
+    Input('threshold-slider-fpga', 'value'),
     prevent_initial_call=True
 )
-def update_threshold(threshold):
-    """Callback to handle threshold slider changes in real-time."""
-    for sim in simulators:
-        sim.detector.update_threshold(threshold)
+def update_threshold_fpga(threshold):
+    """Update threshold for the FPGA simulator only."""
+    if fpga_sim:
+        fpga_sim.detector.update_threshold(threshold)
+    return dash.no_update
+
+
+@app.callback(
+    Output('simulation-state', 'data', allow_duplicate=True),
+    Input('threshold-slider-cpu', 'value'),
+    prevent_initial_call=True
+)
+def update_threshold_cpu(threshold):
+    """Update threshold for the CPU simulator only."""
+    if cpu_sim:
+        cpu_sim.detector.update_threshold(threshold)
     return dash.no_update
 
 
@@ -1623,7 +1814,11 @@ def update_xai_sections(n, state):
 
     if not shap_payload:
         last_xai_anomaly_timestamp = None
-        return _shap_placeholder(), _shap_placeholder(), _shap_placeholder()
+        return (
+            _shap_placeholder(f"SHAP unavailable at {XAI_BASE_URL}"),
+            _shap_placeholder(f"SHAP unavailable at {XAI_BASE_URL}"),
+            _shap_placeholder(f"SHAP unavailable at {XAI_BASE_URL}")
+        )
 
     if last_xai_anomaly_timestamp != anomaly_timestamp:
         iframe_refresh_serial += 1
@@ -2036,11 +2231,14 @@ def create_anomaly_figure():
                 hoverinfo='x+y+name'
             ), row=1, col=col)
 
+        sim = _get_simulator_by_label(device_key)
+        threshold = sim.detector.threshold if sim else detector.threshold
+
         fig.add_hline(
-            y=detector.threshold,
+            y=threshold,
             line_dash="dash",
             line_color="red",
-            annotation_text=f"Threshold ({detector.threshold:.6f})",
+            annotation_text=f"Threshold ({threshold:.6f})",
             annotation_position="top right",
             row=1,
             col=col
