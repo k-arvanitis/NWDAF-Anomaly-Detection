@@ -170,6 +170,12 @@ class TrainPipeline:
 
             best_checkpoint['metrics'].update(test_metrics)
 
+            if mlflow.active_run():
+                try:
+                    mlflow.log_metrics(test_metrics, step=best_checkpoint.get('epoch', start_epoch))
+                except Exception as exc:
+                    logging.warning(f"Failed to log test metrics to MLflow overview: {exc}")
+
             try:
                 self.model.to('cpu')
 
@@ -263,6 +269,8 @@ class TrainPipeline:
                 parent_run_id=self.mlflow_config.parent_run_id,
                 nested=True
             )
+            # Ensure MLflow explicitly records the parent relationship (some backends require the tag).
+            mlflow.set_tag('mlflow.parentRunId', self.mlflow_config.parent_run_id)
         else:
             run = mlflow.start_run(
                 run_id=self.mlflow_config.child_run_id,
@@ -314,3 +322,7 @@ def main():
     """CLI entry point for training pipeline execution."""
     from fire import Fire
     Fire(TrainPipeline)
+
+
+if __name__ == '__main__':
+    main()

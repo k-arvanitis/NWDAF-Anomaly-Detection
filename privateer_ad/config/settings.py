@@ -205,18 +205,33 @@ class TrainingConfig(BaseSettings):
         direction (Literal): Optimization direction for target metric
     """
     # Optimization parameters
-    learning_rate: float = Field(default=0.0001, gt=0.0)
-    epochs: int = Field(default=100, gt=0)
+    learning_rate: float = Field(default=0.0002, gt=0.0)
+    epochs: int = Field(default=500, gt=0)
     loss_fn_name: str = Field(default='L1Loss')
 
     # Early stopping
     es_enabled: bool = Field(default=True)
-    es_patience: int = Field(default=20, gt=0)
+    es_patience: int = Field(default=50, gt=0)
     es_warmup: int = Field(default=10, gt=0)
 
     # Evaluation parameters
     target_metric: str = Field(default='val_f1-score')
     direction: Literal['minimize', 'maximize'] = Field(default='maximize')
+    threshold_strategy: Literal['roc', 'precision_at_target', 'f_beta'] = Field(
+        default='roc',
+        description="Strategy for selecting validation threshold."
+    )
+    target_precision: float = Field(
+        default=0.7,
+        ge=0.0,
+        le=1.0,
+        description="Minimum precision required when using precision_at_target strategy."
+    )
+    threshold_beta: float = Field(
+        default=0.5,
+        gt=0.0,
+        description="Beta parameter for f_beta threshold strategy (beta < 1 favors precision)."
+    )
 
     model_config = {'env_prefix': 'PRIVATEER_TRAIN_',
                     'env_file': '.env',
@@ -284,9 +299,9 @@ class FederatedLearningConfig(BaseSettings):
 
     server_address: str = Field(default="[::]:8081")
     num_rounds: int = Field(default=100, gt=0)
-    n_clients: int = Field(default=3, gt=0)
-    fraction_fit: float = Field(default=1.0, gt=0.0, le=1.0)
-    fraction_evaluate: float = Field(default=1.0, gt=0.0, le=1.0)
+    n_clients: int = Field(default=50, gt=0)
+    fraction_fit: float = Field(default=0.2, gt=0.0, le=1.0)
+    fraction_evaluate: float = Field(default=0.02, gt=0.0, le=1.0)
 
     secure_aggregation_enabled: bool = Field(default=True)
     num_shares: int = Field(default=3, gt=1)
@@ -294,7 +309,7 @@ class FederatedLearningConfig(BaseSettings):
     secagg_timeout: int = Field(default=300, gt=0)
     secagg_max_weight: int = Field(default=200000, gt=0)
 
-    epochs_per_round: int = Field(default=1, gt=0)
+    epochs_per_round: int = Field(default=3, gt=0)
     partition_data: bool = Field(default=True)
 
     model_config = {'env_prefix': 'PRIVATEER_FL_',
@@ -315,7 +330,7 @@ class PrivacyConfig(BaseSettings):
         anonymization_enabled (bool): Data anonymization protocol activation
     """
 
-    dp_enabled: bool = Field(default=True)
+    dp_enabled: bool = Field(default=False)
     target_epsilon: float = Field(default=0.5, gt=0.0)
     target_delta: float = Field(default=1e-6, gt=0.0)
     max_grad_norm: float = Field(default=.7, gt=0.0)

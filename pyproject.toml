@@ -39,7 +39,8 @@ dependencies = [
     "pydantic-settings==2.9.1",
     "joblib==1.5.1",
     "kafka-python==2.2.10",
-    "sphinx==8.2.3",
+    'sphinx<8 ; python_version < "3.11"',
+    'sphinx==8.2.3 ; python_version >= "3.11"',
     "sphinx-rtd-theme==3.0.2",
     "kaleido==0.2.1"
 ]
@@ -66,9 +67,10 @@ serverapp = "privateer_ad.fl.server:app"
 clientapp = "privateer_ad.fl.client:app"
 
 [tool.flwr.app.config]  # Run Config
-n-clients=3
-epochs = 1
+n-clients=50
+epochs = 20
 partition = true
+num-server-rounds = 250
 
 [tool.flwr.federations]
 default = "local-simulation"

@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from tqdm import tqdm
-from sklearn.metrics import roc_curve, roc_auc_score, classification_report
+from sklearn.metrics import roc_curve, roc_auc_score, classification_report, average_precision_score
 
 from privateer_ad.config import TrainingConfig
 from privateer_ad.visualizations import Visualizer
@@ -179,6 +179,7 @@ class ModelEvaluator:
 
         target_names = ['Benign', 'Malicious']
         metrics = {'roc_auc': float(roc_auc_score(y_true=y_true, y_score=anomaly_scores)),
+                   'average_precision': float(average_precision_score(y_true=y_true, y_score=anomaly_scores)),
                    'loss': float(np.mean(anomaly_scores))}
 
         metrics.update(classification_report(y_true=y_true,

@@ -2,14 +2,18 @@ import logging
 
 from copy import deepcopy
 from pprint import pprint
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 import mlflow
 import numpy as np
 import torch
 
 from tqdm import tqdm
-from sklearn.metrics import classification_report, roc_curve, roc_auc_score
+from sklearn.metrics import (classification_report,
+                             roc_curve,
+                             roc_auc_score,
+                             average_precision_score,
+                             precision_recall_curve)
 
 from privateer_ad.config import TrainingConfig
 
@@ -111,7 +115,7 @@ class ModelTrainer:
                 train_report = self._training_loop(epoch=epoch, train_dl=train_dl)
 
                 # Validation phase
-                val_report = self._validation_loop(val_dl=val_dl)
+                val_report = self._validation_loop(val_dl=val_dl, epoch=epoch)
 
                 # Log metrics
                 self.log_metrics(train_report | val_report, epoch)
@@ -168,7 +172,7 @@ class ModelTrainer:
         avg_loss = total_loss / len(train_dl)
         return {'loss': avg_loss}
 
-    def _validation_loop(self, val_dl) -> Dict[str, float]:
+    def _validation_loop(self, val_dl, epoch: Optional[int] = None) -> Dict[str, float]:
         """
         Validation with threshold optimization and balanced metrics.
 
@@ -226,6 +230,66 @@ class ModelTrainer:
         optimal_idx = np.argmin(np.sqrt(np.power(fpr, 2) + np.power(1 - tpr, 2)))
         threshold = thresholds[optimal_idx]
 
+        precision_curve, recall_curve, pr_thresholds = precision_recall_curve(
+            y_true=y_true,
+            probas_pred=y_score
+        )
+        aligned_precision = precision_curve[:-1]
+        aligned_recall = recall_curve[:-1]
+
+        roc_threshold = thresholds[optimal_idx]
+        selected_threshold = roc_threshold
+        fbeta_score = None
+
+        strategy = self.training_config.threshold_strategy
+
+        if (strategy == 'precision_at_target'
+                and pr_thresholds.size > 0):
+            target_precision = self.training_config.target_precision
+            candidate_indices = np.where(aligned_precision >= target_precision)[0]
+            if candidate_indices.size > 0:
+                best_idx = candidate_indices[0]
+                chosen_precision = aligned_precision[best_idx]
+                chosen_recall = aligned_recall[best_idx]
+                selected_threshold = pr_thresholds[best_idx]
+                logging.info(
+                    'Using precision_at_target threshold: %.6f (precision=%.2f, recall=%.2f, target precision=%.2f)',
+                    selected_threshold,
+                    chosen_precision,
+                    chosen_recall,
+                    target_precision
+                )
+            else:
+                logging.warning(
+                    'Target precision %.2f not reachable (max=%.2f). Falling back to ROC-based threshold.',
+                    target_precision,
+                    aligned_precision.max(initial=0.0)
+                )
+        elif strategy == 'f_beta' and pr_thresholds.size > 0:
+            beta = self.training_config.threshold_beta
+            beta_sq = beta ** 2
+            denom = (beta_sq * aligned_precision) + aligned_recall
+            f_scores = np.zeros_like(aligned_precision)
+            valid_mask = denom > 0
+            f_scores[valid_mask] = (1 + beta_sq) * aligned_precision[valid_mask] * aligned_recall[valid_mask] / denom[valid_mask]
+
+            if np.any(valid_mask):
+                best_idx = int(np.argmax(f_scores))
+                selected_threshold = pr_thresholds[best_idx]
+                fbeta_score = float(f_scores[best_idx])
+                logging.info(
+                    'Using f_beta threshold: %.6f (F_beta=%.4f, precision=%.2f, recall=%.2f, beta=%.2f)',
+                    selected_threshold,
+                    f_scores[best_idx],
+                    aligned_precision[best_idx],
+                    aligned_recall[best_idx],
+                    beta
+                )
+            else:
+                logging.warning('F-beta computation invalid. Falling back to ROC-based threshold.')
+
+        threshold = selected_threshold
+
         # Compute metrics
         metrics = self.calculate_metrics(rec_errors=y_score,
                                          y_true=y_true,
@@ -241,7 +305,14 @@ class ModelTrainer:
         report_dict = {'loss': np.mean(y_score),
                        'threshold': float(threshold)}
 
+        if self.training_config.threshold_strategy == 'precision_at_target':
+            report_dict['threshold_precision_target'] = float(self.training_config.target_precision)
+        elif self.training_config.threshold_strategy == 'f_beta' and fbeta_score is not None:
+            report_dict['threshold_fbeta_beta'] = float(self.training_config.threshold_beta)
+            report_dict['threshold_fbeta_score'] = fbeta_score
+
         report_dict |= metrics | balanced_metrics
+
         report_dict = {f'_'.join(['val', k]) :  v for k, v in report_dict.items()}
         return report_dict
 
@@ -251,7 +322,10 @@ class ModelTrainer:
                                               y_pred=y_pred,
                                               target_names=target_names,
                                               output_dict=True)['macro avg']
-        macro_metrics.update({'roc_auc': roc_auc_score(y_true=y_true, y_score=rec_errors)})
+        macro_metrics.update({
+            'roc_auc': roc_auc_score(y_true=y_true, y_score=rec_errors),
+            'average_precision': average_precision_score(y_true=y_true, y_score=rec_errors)
+        })
 
         if prefix != '':
             macro_metrics = {'_'.join([prefix, k]): v for k, v in macro_metrics.items()}
@@ -263,7 +337,11 @@ class ModelTrainer:
         self.metrics.update(metrics)
 
         # Log to MLFlow
-        mlflow.log_metrics(self.metrics, step=epoch)
+        try:
+            if mlflow.active_run():
+                mlflow.log_metrics(self.metrics, step=epoch)
+        except Exception as e:
+            logging.debug(f"Skipping MLflow logging (no active run): {e}")
 
         # Format and log to console
         formatted_metrics = [f'{key}: {str(round(value, 5))}' for key, value in self.metrics.items()]

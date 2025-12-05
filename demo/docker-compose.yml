@@ -1,6 +1,7 @@
 services:
   # Kafka for event streaming
   kafka:
+    # Use a current Bitnami Kafka tag; previous pinned tags were removed from the registry
     image: bitnami/kafka:latest
     container_name: privateer-kafka
     ports:
@@ -33,12 +34,11 @@ services:
   # MLflow for model registry
   mlflow:
     image: ghcr.io/mlflow/mlflow:latest
-    container_name: privateer-mlflow
     ports:
       - "5001:5001"
     volumes:
-      - ./mlruns:/mlruns
-      - ./mlartifacts:/mlartifacts
+      - ~/mlflow-server/mlruns:/mlruns
+      - ~/mlflow-server/mlartifacts:/mlartifacts
     command: mlflow server --host 0.0.0.0 --port 5001
 
   # Data Producer
@@ -73,7 +73,7 @@ services:
       - ../scalers:/app/scalers:ro
     restart: unless-stopped
 
-# demo/docker-compose.yml - detector service update
+# Detector service update
   anomaly-detector:
     build:
       context: .

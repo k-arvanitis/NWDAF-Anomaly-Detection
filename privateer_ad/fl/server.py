@@ -62,6 +62,7 @@ def main(grid: Grid, context: Context) -> None:
 
     data_proc = DataProcessor()
     model_config = ModelConfig(input_size=len(data_proc.input_features))
+    val_dl = data_proc.get_dataloader('val', only_benign=False, train=False)
     test_dl = data_proc.get_dataloader('test', only_benign=False, train=False)
     sample = next(iter(test_dl))[0]['encoder_cont'][:1].to('cpu')
     strategy = CustomStrategy(training_config=training_config, model_config=model_config, mlflow_config=mlflow_config)
@@ -95,8 +96,17 @@ def main(grid: Grid, context: Context) -> None:
 
         evaluator = ModelEvaluator(device=device)
 
-        metrics, _ = evaluator.evaluate(strategy.model, test_dl, prefix='global_test', step=fl_config.num_rounds)
-        logging.info(f"Final global evaluation metrics: {metrics}")
+        val_metrics, _ = evaluator.evaluate(strategy.model,
+                                            val_dl,
+                                            prefix='global_val',
+                                            step=fl_config.num_rounds)
+        logging.info(f"Final global validation metrics: {val_metrics}")
+
+        test_metrics, _ = evaluator.evaluate(strategy.model,
+                                             test_dl,
+                                             prefix='global_test',
+                                             step=fl_config.num_rounds)
+        logging.info(f"Final global test metrics: {test_metrics}")
 
         log_model(model=strategy.model,
                   model_name='global_TransformerAD',

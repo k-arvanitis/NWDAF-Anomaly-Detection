@@ -167,3 +167,16 @@ data/*
 data/raw/*.csv
 data/processed/*.csv
 
+demo/mlruns/
+demo/mlartifacts/
+demo/xai_integration_and_docker1/backend/datasets/
+demo/xai_integration_and_docker1/backend/models/
+demo/xai_integration_and_docker1/static/
+
+mlruns/
+demo-copy.py
+test.ipynb
+
+
+/scripts
+NWDAF-Anomaly-Detection.code-workspace

@@ -1,4 +1,7 @@
 import logging
+from typing import Any, Dict
+
+import numpy as np
 
 from flwr.common import Context
 from flwr.common.config import ConfigRecord
@@ -61,16 +64,21 @@ class SecAggFlowerClient(NumPyClient):
         """
         self.client_state = context.state
         self.mlflow_config = MLFlowConfig()
+        # Disable client-side MLflow to keep the dashboard focused on the server
+        # (parent) run and aggregated performance.
+        self.mlflow_config.enabled = False
         self.training_config = TrainingConfig()
         self.data_config = DataConfig()
         if 'run_ids' not in self.client_state.config_records:
             self.client_state.config_records['run_ids'] = ConfigRecord()
 
-        self.mlflow_config.parent_run_id = self.client_state.config_records['run_ids'].get('parent_run_id', None)
-        self.mlflow_config.child_run_id = self.client_state.config_records['run_ids'].get('child_run_id', None)
-        self.training_config.epochs = int(context.run_config.get('epochs'))
         self.data_config.partition_id = context.node_config['partition-id']
         self.data_config.num_partitions = context.node_config['num-partitions']
+
+        self.mlflow_config.parent_run_id = self.client_state.config_records['run_ids'].get('parent_run_id', None)
+        self.mlflow_config.child_run_id = self.client_state.config_records['run_ids'].get('child_run_id', None) 
+        self.training_config.epochs = int(context.run_config.get('epochs'))
+
         logging.info(f'Client {self.data_config.partition_id} initialized')
 
 
@@ -118,17 +126,20 @@ class SecAggFlowerClient(NumPyClient):
 
         server_round = config.get('server_round')
 
-        if self.mlflow_config.parent_run_id is None:
-            self.mlflow_config.parent_run_id = config.get('server_run_id', None)
+        server_run_id = config.get('server_run_id', None)
+        if server_run_id and server_run_id != self.mlflow_config.parent_run_id:
+            self.mlflow_config.parent_run_id = server_run_id
+            self.mlflow_config.child_run_id = None  # Force new client run for each server session
             self.client_state.config_records['run_ids'].update({'parent_run_id': self.mlflow_config.parent_run_id})
             logging.info(f'Server run id {self.mlflow_config.parent_run_id}')
 
         training_pipeline = TrainPipeline(data_config=self.data_config,
                                           training_config=self.training_config,
                                           mlflow_config=self.mlflow_config)
-        if self.client_state.config_records['run_ids'].get('child_run_id', None) is None:
-            self.mlflow_config.child_run_id = training_pipeline.mlflow_config.child_run_id
-            self.client_state.config_records['run_ids']['child_run_id'] = self.mlflow_config.child_run_id
+        self.mlflow_config.child_run_id = training_pipeline.mlflow_config.child_run_id
+        # Persist run IDs for continuity across rounds
+        if self.mlflow_config.child_run_id is not None:
+            self.client_state.config_records['run_ids'].update({'child_run_id': self.mlflow_config.child_run_id})
 
         logging.info(f'Round {server_round} '
                     f'- Client {self.data_config.partition_id} '
@@ -137,13 +148,50 @@ class SecAggFlowerClient(NumPyClient):
 
         set_weights(training_pipeline.model, parameters)
 
+        # Temporary debug: track local weight norm change to confirm updates
+        try:
+            pre_arrs = get_weights(training_pipeline.model)
+            pre_l2 = float(np.sqrt(sum(float(np.sum(a.astype(np.float64) ** 2)) for a in pre_arrs)))
+            logging.info(f"[Client {self.data_config.partition_id}] Round {server_round} pre-train Param L2: {pre_l2:.6f}")
+        except Exception as e:
+            pre_l2 = None
+            logging.warning(f"[Client {self.data_config.partition_id}] Round {server_round} failed to compute pre-train norm: {e}")
+
         # Get results
         best_checkpoint = training_pipeline.train_model(start_epoch=self.training_config.epochs * (server_round - 1))
 
         weights = get_weights(training_pipeline.model)
 
+        # Compute post-train L2 and delta
+        try:
+            post_l2 = float(np.sqrt(sum(float(np.sum(a.astype(np.float64) ** 2)) for a in weights)))
+            if pre_l2 is None:
+                logging.info(f"[Client {self.data_config.partition_id}] Round {server_round} post-train Param L2: {post_l2:.6f} (no pre)")
+            else:
+                logging.info(f"[Client {self.data_config.partition_id}] Round {server_round} post-train Param L2: {post_l2:.6f} | Δ: {post_l2 - pre_l2:.6e}")
+        except Exception as e:
+            post_l2 = None
+            logging.warning(f"[Client {self.data_config.partition_id}] Round {server_round} failed to compute post-train norm: {e}")
+
         num_examples = sum(len(batch[0]['encoder_cont']) for batch in training_pipeline.val_dl)
-        return weights, num_examples, best_checkpoint['metrics']
+
+        # Sanitize metrics to Python primitives for Flower compatibility
+        def _to_primitive(v: Any) -> Any:
+            if isinstance(v, np.generic):
+                return v.item()
+            if isinstance(v, np.ndarray):
+                # Convert arrays to lists of Python primitives
+                return np.asarray(v).tolist()
+            return v
+
+        sanitized_metrics: Dict[str, Any] = {k: _to_primitive(v) for k, v in best_checkpoint['metrics'].items()}
+        # Attach debug metrics to observe updates across federation
+        if post_l2 is not None:
+            sanitized_metrics['client_weight_l2'] = _to_primitive(post_l2)
+        if (pre_l2 is not None) and (post_l2 is not None):
+            sanitized_metrics['client_weight_l2_delta'] = _to_primitive(post_l2 - pre_l2)
+
+        return weights, num_examples, sanitized_metrics
 
     def evaluate(self, parameters, config):
         """
@@ -190,7 +238,18 @@ class SecAggFlowerClient(NumPyClient):
         num_examples = sum(len(batch[0]['encoder_cont']) for batch in training_pipeline.test_dl)
         print('eval metrics', metrics)
         loss = metrics.pop('test_loss')
-        return float(loss), num_examples, metrics
+
+        # Ensure remaining metrics are Python primitives
+        def _to_primitive(v: Any) -> Any:
+            if isinstance(v, np.generic):
+                return v.item()
+            if isinstance(v, np.ndarray):
+                return np.asarray(v).tolist()
+            return v
+
+        sanitized_metrics: Dict[str, Any] = {k: _to_primitive(v) for k, v in metrics.items()}
+
+        return float(loss), num_examples, sanitized_metrics
 
 def client_fn(context: Context):
     """

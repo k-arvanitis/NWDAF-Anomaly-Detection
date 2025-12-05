@@ -100,8 +100,8 @@ class CustomStrategy(FedAvg):
         self.mlflow_config = mlflow_config or MLFlowConfig()
         self.training_config = training_config or TrainingConfig()
         self.model_config = model_config or ModelConfig()
-        # Create model with proper configuration
-        self.model = TransformerAD()
+        # Create model with proper configuration (use the provided model_config)
+        self.model = TransformerAD(self.model_config)
         initial_parameters = ndarrays_to_parameters([val.cpu().numpy() for _, val in self.model.state_dict().items()])
         # Initialize parent strategy with custom config functions
         super().__init__(
@@ -117,6 +117,14 @@ class CustomStrategy(FedAvg):
         else:
             self.best_target_metric = np.inf
         self.best_metrics = {}
+
+        # Debug logging state (temporary instrumentation):
+        # - Track previous aggregated parameter norm to surface whether the
+        #   global model actually changes between rounds
+        # - Track previous aggregated metrics to log per-round deltas
+        self._last_param_norm: Optional[float] = None
+        self._last_agg_metrics: Optional[dict] = None
+        self._last_eval_metrics: Optional[dict] = None
 
     def _fit_config_fn(self, server_round: int):
         """
@@ -194,7 +202,36 @@ class CustomStrategy(FedAvg):
                                                           distribution to clients in
                                                           subsequent federation rounds.
         """
+        # Temporary debug: log number of results and total examples
+        try:
+            total_examples = sum(int(res[1].num_examples) for res in results)
+            logging.info(f"[Round {server_round}] Fit results: {len(results)} clients, total_examples={total_examples}")
+        except Exception:
+            logging.info(f"[Round {server_round}] Fit results: {len(results)} clients")
+
         parameters_aggregated, metrics_aggregated = super().aggregate_fit(server_round, results, failures)
+
+        # Temporary debug: compute a simple checksum/norm for aggregated parameters
+        try:
+            if parameters_aggregated is None:
+                logging.info(f"[Round {server_round}] Aggregated parameters: None (no updates)")
+            else:
+                arrs = parameters_to_ndarrays(parameters_aggregated)
+                if len(arrs) == 0:
+                    logging.info(f"[Round {server_round}] Aggregated parameters: empty array list")
+                else:
+                    # L2 norm of all params in float64 for stability
+                    total_l2 = float(np.sqrt(sum(float(np.sum(a.astype(np.float64) ** 2)) for a in arrs)))
+                    if self._last_param_norm is None:
+                        logging.info(f"[Round {server_round}] Param L2: {total_l2:.6f} (initial)")
+                    else:
+                        logging.info(
+                            f"[Round {server_round}] Param L2: {total_l2:.6f} | "
+                            f"Δ: {total_l2 - self._last_param_norm:.6e}"
+                        )
+                    self._last_param_norm = total_l2
+        except Exception as e:
+            logging.warning(f"[Round {server_round}] Failed to compute param norm: {e}")
         # Update best model if target metric improved
         logging.warning(f'metrics_aggregated: {metrics_aggregated}')
         if metrics_aggregated:
@@ -206,8 +243,34 @@ class CustomStrategy(FedAvg):
                     set_weights(self.model, parameters_to_ndarrays(parameters_aggregated))
                     logging.info(f"New best model at round {server_round} with "
                                  f"{self.training_config.target_metric}: {self.best_target_metric:.5f}")
-        if mlflow.active_run() and metrics_aggregated:
-            mlflow.log_metrics(metrics_aggregated, step=server_round)
+        # Temporary debug: log target metric delta across rounds
+        try:
+            if metrics_aggregated and self.training_config.target_metric in metrics_aggregated:
+                cur = float(metrics_aggregated[self.training_config.target_metric])
+                prev = None if not self._last_agg_metrics else self._last_agg_metrics.get(self.training_config.target_metric)
+                if prev is None:
+                    logging.info(
+                        f"[Round {server_round}] {self.training_config.target_metric}: {cur:.6f} (initial)"
+                    )
+                else:
+                    logging.info(
+                        f"[Round {server_round}] {self.training_config.target_metric}: {cur:.6f} | Δ: {cur - prev:.6e}"
+                    )
+                # Store snapshot for next delta
+                self._last_agg_metrics = dict(metrics_aggregated)
+        except Exception as e:
+            logging.warning(f"[Round {server_round}] Failed to log target metric delta: {e}")
+
+        # Ensure MLflow context is correctly attached to the server run before logging
+        try:
+            if metrics_aggregated:
+                mlflow.set_tracking_uri(self.mlflow_config.tracking_uri)
+                active = mlflow.active_run()
+                if (active is None) or (active.info.run_id != self.mlflow_config.parent_run_id):
+                    mlflow.start_run(run_id=self.mlflow_config.parent_run_id)
+                mlflow.log_metrics(metrics_aggregated, step=server_round)
+        except Exception as e:
+            logging.warning(f"Skipping MLflow metrics logging for aggregate_fit (round {server_round}): {e}")
 
         return parameters_aggregated, metrics_aggregated
 
@@ -242,9 +305,44 @@ class CustomStrategy(FedAvg):
                                                      metrics for federation assessment
                                                      and tracking purposes.
         """
+        # Temporary debug: log number of eval results and total examples
+        try:
+            total_examples = sum(int(res[1].num_examples) for res in results)
+            logging.info(f"[Round {server_round}] Eval results: {len(results)} clients, total_examples={total_examples}")
+        except Exception:
+            logging.info(f"[Round {server_round}] Eval results: {len(results)} clients")
+
         loss_aggregated, metrics_aggregated = super().aggregate_evaluate(server_round, results, failures)
-        # Log metrics to MLFlow
-        if mlflow.active_run() and metrics_aggregated:
-            mlflow.log_metrics(metrics_aggregated, step=server_round)
-            mlflow.log_metric('test_loss', loss_aggregated, step=server_round)
+
+        # Temporary debug: per-round delta for a common eval metric like test_roc_auc
+        try:
+            key = None
+            # Prefer test_roc_auc if available; otherwise pick the training target metric if present
+            if metrics_aggregated and 'test_roc_auc' in metrics_aggregated:
+                key = 'test_roc_auc'
+            elif metrics_aggregated and self.training_config.target_metric in metrics_aggregated:
+                key = self.training_config.target_metric
+
+            if key is not None:
+                cur = float(metrics_aggregated[key])
+                prev = None if not self._last_eval_metrics else self._last_eval_metrics.get(key)
+                if prev is None:
+                    logging.info(f"[Round {server_round}] {key}: {cur:.6f} (initial eval)")
+                else:
+                    logging.info(f"[Round {server_round}] {key}: {cur:.6f} | Δ: {cur - prev:.6e}")
+                self._last_eval_metrics = dict(metrics_aggregated)
+        except Exception as e:
+            logging.warning(f"[Round {server_round}] Failed to log eval metric delta: {e}")
+        # Log metrics to MLFlow (reattach to server run if needed)
+        try:
+            if metrics_aggregated:
+                mlflow.set_tracking_uri(self.mlflow_config.tracking_uri)
+                active = mlflow.active_run()
+                if (active is None) or (active.info.run_id != self.mlflow_config.parent_run_id):
+                    mlflow.start_run(run_id=self.mlflow_config.parent_run_id)
+                mlflow.log_metrics(metrics_aggregated, step=server_round)
+                if loss_aggregated is not None:
+                    mlflow.log_metric('test_loss', loss_aggregated, step=server_round)
+        except Exception as e:
+            logging.warning(f"Skipping MLflow metrics logging for aggregate_evaluate (round {server_round}): {e}")
         return loss_aggregated, metrics_aggregated

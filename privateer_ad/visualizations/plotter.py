@@ -3,7 +3,11 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
 
-from sklearn.metrics import confusion_matrix, roc_curve, auc
+from sklearn.metrics import (confusion_matrix,
+                             roc_curve,
+                             auc,
+                             precision_recall_curve,
+                             average_precision_score)
 
 
 class Visualizer:
@@ -63,6 +67,8 @@ class Visualizer:
         # Create confusion matrix visualizations
         self.figures[f'{prefix}_confusion_matrix'] = self.create_confusion_matrix(y_true, y_pred, target_names)
         self.figures[f'{prefix}_roc_curve'] = self.create_roc_curve(y_true, y_pred, scores, target_names)
+        if scores is not None:
+            self.figures[f'{prefix}_precision_recall_curve'] = self.create_precision_recall_curve(y_true, scores)
         # Create distribution plot if we have scores and threshold
         if scores is not None and threshold is not None:
             self.figures[f'{prefix}_distribution'] = self.create_distribution_plot(scores, y_true, threshold)
@@ -118,6 +124,34 @@ class Visualizer:
         plt.ylabel('True Positive Rate', fontsize=12)
         plt.legend(loc='lower right', fontsize=10)
         plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+
+        return fig
+
+    @staticmethod
+    def create_precision_recall_curve(y_true, scores):
+        """
+        Generate Precision-Recall curve visualization for anomaly detection.
+
+        Args:
+            y_true (array): True binary labels
+            scores (array): Continuous anomaly scores
+
+        Returns:
+            matplotlib.figure.Figure: Precision-Recall curve visualization
+        """
+        precision, recall, _ = precision_recall_curve(y_true, scores)
+        ap = average_precision_score(y_true, scores)
+
+        fig, ax = plt.subplots(figsize=(10, 8))
+        ax.step(recall, precision, where='post', label=f'AP = {ap:.2f}')
+        ax.set_xlabel('Recall')
+        ax.set_ylabel('Precision')
+        ax.set_title('Precision-Recall Curve', fontsize=14, pad=20)
+        ax.set_xlim([0.0, 1.0])
+        ax.set_ylim([0.0, 1.05])
+        ax.legend(loc='lower left', fontsize=10)
+        ax.grid(True, alpha=0.3)
         plt.tight_layout()
 
         return fig

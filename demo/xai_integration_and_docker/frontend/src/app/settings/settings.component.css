@@ -1,0 +1,269 @@
+/* Main Container */
+.container {
+  font-family: 'Arial', sans-serif;
+  margin: 30px auto;
+  padding: 20px;
+  max-width: 1200px;
+  background-color: #f9f9f9;
+  border-radius: 12px;
+  box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+}
+
+/* Title */
+.title {
+  text-align: center;
+  font-size: 2.5rem;
+  color: #444;
+  margin-bottom: 20px;
+}
+
+/* Description */
+.description {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin: 20px 0;
+  padding: 10px;
+  background-color: #f9f9f9;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.explanation-text {
+  width: 100%;
+  height: auto; /* Removei o tamanho fixo para o texto */
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 14px;
+  color: #555;
+  background-color: #f7f7f7;
+  text-align: justify; /* Justifica o texto */
+  line-height: 1.6; /* Adiciona altura de linha para melhor legibilidade */
+  overflow-y: auto; /* Permite rolagem caso o texto ultrapasse a altura disponível */
+}
+
+/* Single Column Layout */
+.single-column {
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+
+/* Instance Label */
+.instance-label {
+  font-size: 14px;
+  color: #444;
+  margin-bottom: 5px;
+}
+
+/* Input Fields */
+input {
+  padding: 10px;
+  font-size: 16px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  transition: box-shadow 0.3s ease;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+input:focus {
+  box-shadow: 0 0 5px #007bff;
+  outline: none;
+}
+
+/* Buttons */
+button {
+  background-color: #007bff;
+  color: white;
+  padding: 12px 20px;
+  border: none;
+  border-radius: 8px;
+  font-size: 16px;
+  cursor: pointer;
+  transition: background-color 0.3s ease, transform 0.2s ease;
+  width: 100%;
+}
+
+button:hover {
+  background-color: #0056b3;
+  transform: translateY(-2px);
+}
+
+/* Feedback Message */
+.feedback-message {
+  margin-top: 20px;
+  padding: 10px;
+  background: #d4edda;
+  color: #155724;
+  border: 1px solid #c3e6cb;
+  border-radius: 5px;
+  font-size: 1rem;
+  text-align: center;
+}
+
+.justified-text {
+  text-align: justify; /* Justifica o texto */
+  font-size: 16px; /* Ajuste o tamanho da fonte conforme necessário */
+  line-height: 1.5; /* Ajuste a altura da linha para melhorar a legibilidade */
+}
+
+/* Adicionando estilos para o select */
+select {
+  padding: 10px;
+  font-size: 16px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  transition: box-shadow 0.3s ease;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+select:focus {
+  box-shadow: 0 0 5px #007bff;
+  outline: none;
+}
+
+textarea {
+  padding: 10px;
+  font-size: 14px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  font-family: monospace;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+}
+textarea:focus {
+  box-shadow: 0 0 5px #007bff;
+  outline: none;
+}
+
+/* Status Container Styles */
+.status-container {
+  margin-top: 20px;
+  padding: 15px;
+  border-radius: 8px;
+  background-color: #f8f9fa;
+  border: 1px solid #e9ecef;
+}
+
+.status-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  margin-bottom: 10px;
+  border-radius: 6px;
+  border-left: 4px solid;
+}
+
+.status-item.processing {
+  background-color: #fff3cd;
+  border-left-color: #ffc107;
+}
+
+.status-item.completed {
+  background-color: #d4edda;
+  border-left-color: #28a745;
+}
+
+.status-indicator {
+  font-size: 20px;
+  line-height: 1;
+  margin-top: 2px;
+}
+
+.status-text {
+  flex: 1;
+}
+
+.status-text strong {
+  display: block;
+  margin-bottom: 5px;
+  color: #495057;
+}
+
+.status-text div {
+  margin: 2px 0;
+  font-size: 14px;
+  color: #6c757d;
+}
+
+/* Button disabled state */
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  background-color: #6c757d;
+}
+
+button:disabled:hover {
+  background-color: #6c757d;
+  transform: none;
+}
+
+/* Custom File Input Styles */
+.file-input-container {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  background-color: #f8f9fa;
+}
+
+.file-select-btn {
+  background-color: #007bff;
+  color: white;
+  border: none;
+  padding: 8px 16px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 14px;
+  transition: background-color 0.3s ease;
+}
+
+.file-select-btn:hover {
+  background-color: #0056b3;
+}
+
+.file-name {
+  color: #6c757d;
+  font-size: 14px;
+  font-style: italic;
+  flex: 1;
+}
+
+/* Upload Feedback Styles */
+.upload-feedback {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+  text-align: center;
+  border: 1px solid;
+}
+
+.upload-feedback.uploading {
+  background-color: #fff3cd;
+  border-color: #ffc107;
+  color: #856404;
+}
+
+.upload-feedback.success {
+  background-color: #d4edda;
+  border-color: #28a745;
+  color: #155724;
+}
+
+.upload-feedback.error {
+  background-color: #f8d7da;
+  border-color: #dc3545;
+  color: #721c24;
+}
