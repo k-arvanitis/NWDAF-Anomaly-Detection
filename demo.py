@@ -17,6 +17,7 @@ import dash_bootstrap_components as dbc
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import requests
 import torch
 from privateer_filter_inference.inference_dense import predict
@@ -48,6 +49,7 @@ EPSILON_MAX = float(os.getenv('ANONYMIZER_EPSILON_MAX', '1.0'))
 EPSILON_STEP = float(os.getenv('ANONYMIZER_EPSILON_STEP', '0.01'))
 SENSITIVE_FEATURES = tuple(os.getenv('ANONYMIZER_SENSITIVE_FEATURES', 'dl_bitrate,ul_bitrate').split(','))
 EXPERIMENT_MODEL_ID = os.getenv('PRIVATEER_EXPERIMENT_ID', 'experiments/20250313-181907')
+DEFAULT_THRESHOLD = float(os.getenv('PRIVATEER_DEFAULT_THRESHOLD', '0.1216268390417099'))
 
 def _env_as_bool(value: str | None, default: bool = False) -> bool:
     if value is None:
@@ -331,7 +333,7 @@ class PrivateerAnomalyDetector:
         self.test_ds = self.data_processor.get_dataset(self.inference_dataset_path, only_benign=False)
         # Shuffle for demo to surface attacks quickly
         self.test_dl = self.data_processor.get_dataloader(self.inference_dataset_path, only_benign=False, train=True)
-        self.threshold = 0.1216268390417099  # Default threshold
+        self.threshold = DEFAULT_THRESHOLD  # Default threshold (overridden if recomputed)
         self.loss_fn = None
         self.model = None
         self.hitl_enabled = False
@@ -1076,7 +1078,7 @@ app.layout = dbc.Container([
             dbc.Card([
                 dbc.CardBody([
                     html.H4("📊 Network Feature Values (Privacy-Preserved)", className="card-title"),
-                    dcc.Graph(id="feature-display", style={'height': '400px'})
+                    dcc.Graph(id="feature-display", style={'height': '420px'})
                 ])
             ])
         ], width=6),
@@ -1084,11 +1086,22 @@ app.layout = dbc.Container([
         dbc.Col([
             dbc.Card([
                 dbc.CardBody([
-                    html.H4("🚨 Anomaly Detection Results", className="card-title"),
-                    dcc.Graph(id="anomaly-detection", style={'height': '400px'})
+                    html.H4("📏 Per-sample Absolute Difference", className="card-title"),
+                    dcc.Graph(id="difference-graph", style={'height': '420px'})
                 ])
             ])
         ], width=6)
+    ], className="mb-4"),
+
+    dbc.Row([
+        dbc.Col([
+            dbc.Card([
+                dbc.CardBody([
+                    html.H4("🚨 Anomaly Detection Results", className="card-title"),
+                    dcc.Graph(id="anomaly-detection", style={'height': '450px'})
+                ])
+            ])
+        ], width=12)
     ], className="mb-4"),
 
     dbc.Row([
@@ -1368,6 +1381,7 @@ def control_simulation(start_clicks, stop_clicks, reset_clicks, state):
 
 @app.callback(
     [Output('feature-display', 'figure'),
+     Output('difference-graph', 'figure'),
      Output('anomaly-detection', 'figure'),
      Output('fpr-trend', 'figure'),
      Output('stats-display', 'children'),
@@ -1381,6 +1395,7 @@ def update_graphs(n, throughput_window, state):
     """Main callback for updating all dashboard visualizations."""
     if not state.get('running', False):
         return (
+            create_empty_figure("Simulation Stopped"),
             create_empty_figure("Simulation Stopped"),
             create_empty_figure("Simulation Stopped"),
             create_empty_figure("Simulation Stopped"),
@@ -1446,6 +1461,7 @@ def update_graphs(n, throughput_window, state):
                 realtime_data[key] = realtime_data[key][-max_points:]
 
     feature_fig = create_feature_figure()
+    diff_fig = create_difference_figure()
     anomaly_fig = create_anomaly_figure()
     fpr_fig = create_fpr_figure()
     stats = create_statistics()
@@ -1454,6 +1470,7 @@ def update_graphs(n, throughput_window, state):
 
     return (
         feature_fig,
+        diff_fig,
         anomaly_fig,
         fpr_fig,
         stats,
@@ -1894,58 +1911,163 @@ def create_feature_figure():
     return fig
 
 
+def create_difference_figure():
+    """Plot |FPGA - CPU| reconstruction error per aligned sample index."""
+    if not realtime_data['timestamp']:
+        return create_empty_figure("No Data Available")
+
+    fpga = []
+    cpu = []
+    for ts, _, dev, err in zip(
+        realtime_data['timestamp'],
+        realtime_data['sample_index'],
+        realtime_data['runtime_device'],
+        realtime_data['reconstruction_error']
+    ):
+        dev_norm = str(dev).lower()
+        if dev_norm == 'fpga':
+            fpga.append((ts, err))
+        elif dev_norm == 'cpu':
+            cpu.append((ts, err))
+
+    if not fpga or not cpu:
+        return create_empty_figure("Waiting for both FPGA and CPU samples")
+
+    fpga_sorted = sorted(fpga, key=lambda x: x[0])
+    cpu_sorted = sorted(cpu, key=lambda x: x[0])
+    paired_len = min(len(fpga_sorted), len(cpu_sorted))
+
+    sample_indices = list(range(1, paired_len + 1))
+    diffs = []
+    for i in range(paired_len):
+        _, err_fpga = fpga_sorted[i]
+        _, err_cpu = cpu_sorted[i]
+        diffs.append(abs(err_fpga - err_cpu))
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=sample_indices,
+        y=diffs,
+        mode='lines',
+        name='|FPGA - CPU|',
+        line=dict(color='#1f4b99', width=1.8),
+        hovertemplate="Sample %{x}<br>|Δ|=%{y:.6f}<extra></extra>"
+    ))
+
+    fig.update_layout(
+        title="Per-sample |anomaly score| difference",
+        xaxis_title="sample index",
+        yaxis_title="|score_fpga - score_cpu|",
+        hovermode='x',
+        margin=dict(t=60, l=70, r=20, b=60),
+        plot_bgcolor="white"
+    )
+    fig.update_xaxes(showgrid=True, gridcolor="#e5e5e5", zeroline=False)
+    fig.update_yaxes(showgrid=True, gridcolor="#e5e5e5", zeroline=False)
+    return fig
+
+
 def create_anomaly_figure():
     """Create reconstruction error plot with threshold and ground truth markers."""
     if not realtime_data['timestamp']:
         return create_empty_figure("No Data Available")
 
-    # Keep the visualization ordered by timestamp, even if ingestion comes unordered.
-    idx_sorted = sorted(range(len(realtime_data['timestamp'])), key=lambda i: realtime_data['timestamp'][i])
-    timestamps = [realtime_data['timestamp'][i] for i in idx_sorted]
-    errors = [realtime_data['reconstruction_error'][i] for i in idx_sorted]
-    is_anomaly_flags = [realtime_data['is_anomaly'][i] for i in idx_sorted]
-    true_labels = [realtime_data['true_label'][i] for i in idx_sorted]
+    def _indices_for_device(label: str):
+        """Return sorted indices for a given runtime device label."""
+        return sorted(
+            [i for i, dev in enumerate(realtime_data.get('runtime_device', [])) if str(dev).lower() == label],
+            key=lambda i: realtime_data['timestamp'][i]
+        )
 
-    fig = go.Figure()
+    device_specs = [
+        ('fpga', 'FPGA'),
+        ('cpu', 'CPU')
+    ]
 
-    colors = ['red' if anomaly else 'blue' for anomaly in is_anomaly_flags]
-
-    fig.add_trace(go.Scatter(
-        x=timestamps,
-        y=errors,
-        mode='markers+lines',
-        name='Reconstruction Error',
-        marker=dict(color=colors, size=6),
-        line=dict(color='gray', width=1)
-    ))
-
-    # Add threshold line
-    fig.add_hline(
-        y=detector.threshold,
-        line_dash="dash",
-        line_color="red",
-        annotation_text=f"Threshold ({detector.threshold:.6f})"
+    fig = make_subplots(
+        rows=1,
+        cols=len(device_specs),
+        shared_yaxes=True,
+        subplot_titles=[title for _, title in device_specs]
     )
 
-    # Add ground truth markers
-    true_anomaly_times = [timestamps[i] for i, label in enumerate(true_labels) if label == 1]
-    true_anomaly_scores = [errors[i] for i, label in enumerate(true_labels) if label == 1]
+    for col, (device_key, device_title) in enumerate(device_specs, start=1):
+        idxs = _indices_for_device(device_key)
+        axis_suffix = '' if col == 1 else col
+        if not idxs:
+            fig.add_annotation(
+                text=f"No {device_title} data yet",
+                xref=f"x{axis_suffix} domain",
+                yref=f"y{axis_suffix} domain",
+                x=0.5,
+                y=0.5,
+                showarrow=False,
+                font=dict(color="gray", size=12),
+                row=1,
+                col=col
+            )
+            continue
 
-    if true_anomaly_times:
+        timestamps = [realtime_data['timestamp'][i] for i in idxs]
+        errors = [realtime_data['reconstruction_error'][i] for i in idxs]
+        true_labels = [realtime_data['true_label'][i] for i in idxs]
+
         fig.add_trace(go.Scatter(
-            x=true_anomaly_times,
-            y=true_anomaly_scores,
-            mode='markers',
-            name='True Attacks',
-            marker=dict(color='orange', size=8, symbol='diamond'),
-            showlegend=True
-        ))
+            x=timestamps,
+            y=errors,
+            mode='markers+lines',
+            name='Reconstruction Error',
+            marker=dict(color='blue', size=6),
+            line=dict(color='gray', width=1),
+            legendgroup='recon',
+            showlegend=(col == 1)
+        ), row=1, col=col)
+
+        anomaly_times = [timestamps[i] for i, idx in enumerate(idxs) if realtime_data['is_anomaly'][idx]]
+        anomaly_scores = [errors[i] for i, idx in enumerate(idxs) if realtime_data['is_anomaly'][idx]]
+        if anomaly_times:
+            fig.add_trace(go.Scatter(
+                x=anomaly_times,
+                y=anomaly_scores,
+                mode='markers',
+                name='Detected Anomalies',
+                marker=dict(color='red', size=8, symbol='x'),
+                showlegend=False,
+                hoverinfo='x+y+name'
+            ), row=1, col=col)
+
+        fig.add_hline(
+            y=detector.threshold,
+            line_dash="dash",
+            line_color="red",
+            annotation_text=f"Threshold ({detector.threshold:.6f})",
+            annotation_position="top right",
+            row=1,
+            col=col
+        )
+
+        true_anomaly_times = [timestamps[i] for i, label in enumerate(true_labels) if label == 1]
+        true_anomaly_scores = [errors[i] for i, label in enumerate(true_labels) if label == 1]
+
+        if true_anomaly_times:
+            fig.add_trace(go.Scatter(
+                x=true_anomaly_times,
+                y=true_anomaly_scores,
+                mode='markers',
+                name='True Attacks',
+                marker=dict(color='gold', size=8, symbol='diamond'),
+                legendgroup='true_attacks',
+                showlegend=(col == 1)
+            ), row=1, col=col)
+
+        fig.update_xaxes(title_text="Time", row=1, col=col)
+
+    fig.update_yaxes(title_text="Reconstruction Error (L1 Loss)", row=1, col=1)
 
     fig.update_layout(
-        title="TransformerAD Anomaly Detection (with Differential Privacy)",
-        xaxis_title="Time",
-        yaxis_title="Reconstruction Error (L1 Loss)",
-        hovermode='x unified'
+        title="TransformerAD Anomaly Detection — FPGA vs CPU",
+        hovermode='x unified',
+        showlegend=True
     )
 
     return fig
